@@ -35,8 +35,8 @@ def example_basic():
         current_max=28000,
         # Hysteresis parameters: (ascending, descending) pairs
         hysteresis_thresholds=[(3, 2), (8, 6), (12, 10)],  # MW
-        hysteresis_low_values=[100, 200, 300, 400],  # m³/h
-        hysteresis_high_values=[100, 250, 350, 450]  # m³/h
+        hysteresis_low_values=[100, 250, 350],  # m³/h
+        hysteresis_high_values=[250, 350, 450]  # m³/h
     )
 
     # Simulate power cycle: increase then decrease
@@ -76,9 +76,9 @@ def example_from_json():
         "BP": {"value": 4, "unit": "bar"},
         "Imax": {"value": 28000, "unit": "A"},
         "hysteresis": {
-            "thresholds": [5, 10, 15],
-            "low_values": [100, 200, 300, 400],
-            "high_values": [100, 250, 350, 450],
+            "thresholds": [[5, 4], [10, 8], [15, 13]],
+            "low_values": [100, 250, 350],
+            "high_values": [250, 350, 450],
             "unit_thresholds": "MW",
             "unit_values": "m³/h"
         }
@@ -126,8 +126,8 @@ def example_with_array():
 
     flow = WaterFlow(
         hysteresis_thresholds=[(3, 2), (8, 6), (12, 10)],
-        hysteresis_low_values=[100, 200, 300, 400],
-        hysteresis_high_values=[100, 250, 350, 450]
+        hysteresis_low_values=[100, 250, 350],
+        hysteresis_high_values=[250, 350, 450]
     )
 
     # Create power cycle with ramp up and ramp down
@@ -156,8 +156,9 @@ def example_with_array():
     plt.grid(True)
 
     # Add threshold lines
-    for threshold in flow.hysteresis_thresholds:
-        plt.axvline(threshold, color='gray', linestyle='--', alpha=0.3)
+    for ascending, descending in flow.hysteresis_thresholds:
+        plt.axvline(ascending, color='gray', linestyle='--', alpha=0.3)
+        plt.axvline(descending, color='gray', linestyle=':', alpha=0.3)
 
     plt.tight_layout()
     plt.savefig('debitbrut_hysteresis_example.png', dpi=150)
