@@ -6,9 +6,8 @@ from typing import Dict, Optional
 
 import pandas as pd
 
-from .channel import CoolingLevel
+from .channel import AxialDiscretization, CoolingLevel
 from .thermohydraulics import (
-    AxialDiscretization,
     ChannelGeometry,
     ChannelInput,
     ThermalHydraulicCalculator,

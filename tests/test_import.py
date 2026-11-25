@@ -14,6 +14,7 @@ FRESH_IMPORT_MODULES = [
     "python_magnetcooling.fitting",
     "python_magnetcooling.heatexchanger_primary",
     "python_magnetcooling.thermohydraulics",
+    "python_magnetcooling.feelpp",
 ]
 
 
