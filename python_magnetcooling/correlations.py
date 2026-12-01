@@ -76,9 +76,9 @@ class MontgomeryCorrelation(HeatCorrelation):
     Montgomery correlation for high heat flux applications
 
     Reference: Montgomery, D.B. "Solenoid Magnet Design" (1969)
-    Formula: h = fuzzy · 1426.404 · (1 + 0.015·(T-273)) · U^0.8 / Dh^0.2
-
-    Note: Original formula uses T in Celsius and Dh in centimeters
+    Formula: h = fuzzy · 1426.404 · (1 + 0.015·(T-273.15)) · U^0.8 / Dh^0.2,
+    with T in Celsius, U in m/s and Dh in meters (same as
+    :func:`python_magnetcooling.cooling.Montgomery`).
     """
 
     def compute(
@@ -89,20 +89,36 @@ class MontgomeryCorrelation(HeatCorrelation):
         hydraulic_diameter: float,
         length: float,
     ) -> float:
-        """Compute heat transfer coefficient using Montgomery correlation"""
+        """Compute the heat transfer coefficient with the Montgomery correlation.
+
+        Parameters
+        ----------
+        temperature : float
+            Water temperature [K].
+        pressure : float
+            Water pressure [bar] (unused).
+        velocity : float
+            Mean flow velocity [m/s].
+        hydraulic_diameter : float
+            Hydraulic diameter [m].
+        length : float
+            Channel length [m] (unused).
+
+        Returns
+        -------
+        float
+            Heat transfer coefficient [W/m²/K].
+        """
 
         # Convert temperature to Celsius for the correlation
         temp_celsius = temperature - 273.15
-
-        # Convert Dh to cm for the correlation
-        dh_cm = hydraulic_diameter * 100.0
 
         h = (
             self.fuzzy_factor
             * 1426.404
             * (1.0 + 0.015 * temp_celsius)
             * exp(log(velocity) * 0.8)
-            / exp(log(dh_cm) * 0.2)
+            / exp(log(hydraulic_diameter) * 0.2)
         )
 
         return h
