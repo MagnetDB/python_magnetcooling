@@ -1440,6 +1440,7 @@ def fit_hysteresis_parameters(
     outlier_method: str = "iqr",
     outlier_threshold: float = 1.5,
     verbose: bool = False,
+    min_dwell: int = 1,
 ) -> HysteresisFit:
     """
     Fit multi-level hysteresis parameters from power/flow time-series data.
@@ -1474,6 +1475,10 @@ def fit_hysteresis_parameters(
         Only used if clean_outliers=True.
     verbose : bool, default=False
         If True, print diagnostic information during fitting.
+    min_dwell : int, default=1
+        Minimum run length of a flow level [samples]; shorter runs (noise
+        flips) are merged into the preceding level. See
+        :func:`python_magnetcooling.hysteresis.estimate_hysteresis_parameters`.
 
     Returns
     -------
@@ -1592,6 +1597,7 @@ def fit_hysteresis_parameters(
         y_col="flow_secondary",
         n_levels=n_levels,
         verbose=verbose,
+        min_dwell=min_dwell,
     )
 
     # Extract results

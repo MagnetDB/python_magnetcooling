@@ -12,12 +12,48 @@ e.g., water flow rates that respond differently to rising vs falling magnet powe
 """
 
 import logging
+import warnings
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+# Above this many distinct y values, data without n_levels is not discrete
+MAX_AUTO_LEVELS = 20
+
+
+def _merge_short_runs(y: np.ndarray, min_dwell: int) -> np.ndarray:
+    """Give runs shorter than ``min_dwell`` samples the value of the preceding run."""
+    out = y.copy()
+    starts = np.r_[0, np.flatnonzero(y[1:] != y[:-1]) + 1]
+    ends = np.r_[starts[1:], len(y)]
+    previous = None
+    for start, end in zip(starts, ends):
+        if end - start < min_dwell and previous is not None:
+            out[start:end] = previous
+        else:
+            previous = out[start]
+    return out
+
+
+def _last_move_direction(x: np.ndarray, tol: float) -> np.ndarray:
+    """Sign (+1/-1, 0 before any move) of the last move of x larger than ``tol`` (dead band)."""
+    out = np.zeros(len(x))
+    reference = None
+    direction = 0.0
+    for i, value in enumerate(np.asarray(x, dtype=float)):
+        if np.isnan(value):
+            pass
+        elif reference is None:
+            reference = value
+        elif value - reference > tol:
+            direction, reference = 1.0, value
+        elif reference - value > tol:
+            direction, reference = -1.0, value
+        out[i] = direction
+    return out
 
 
 def multi_level_hysteresis(
@@ -43,7 +79,9 @@ def multi_level_hysteresis(
         Each descending_threshold must be < corresponding ascending_threshold.
     low_values : List[float]
         Output values for the low state at each threshold level.
-        Must have same length as thresholds.
+        Must have same length as thresholds. Levels are stacked: only
+        ``low_values[0]`` (the output below all levels) is used, and
+        ``low_values[k]`` is expected to equal ``high_values[k - 1]``.
     high_values : List[float]
         Output values for the high state at each threshold level.
         Must have same length as thresholds.
@@ -57,6 +95,12 @@ def multi_level_hysteresis(
     ------
     ValueError
         If parameter lengths don't match or thresholds are not properly ordered
+
+    Warns
+    -----
+    UserWarning
+        If ``low_values[k] != high_values[k - 1]`` for some ``k >= 1``; those
+        ``low_values`` are ignored.
 
     Examples
     --------
@@ -74,6 +118,14 @@ def multi_level_hysteresis(
     - When x increases above ascending_threshold[i], level increases to i
     - When x decreases below descending_threshold[i], level may decrease
     - Different thresholds for ascending/descending create hysteresis loops
+
+    The output has one value per level: ``low_values[0]`` below all levels,
+    ``high_values[i]`` at level ``i``. Leaving level ``i`` downwards gives
+    ``high_values[i - 1]``, never ``low_values[i]``.
+
+    The model has no time: a switch that lags the input (e.g. a pump
+    started by a timer) cannot be represented and shows up as extra
+    hysteresis when the parameters are estimated on ramps.
     """
     if len(thresholds) != len(low_values) or len(thresholds) != len(high_values):
         raise ValueError(
@@ -104,6 +156,15 @@ def multi_level_hysteresis(
     if not all(d < a for d, a in zip(descending_thresholds, ascending_thresholds)):
         raise ValueError(
             "Each descending threshold must be less than its corresponding ascending threshold"
+        )
+
+    unused = [k for k in range(1, len(low_values)) if low_values[k] != high_values[k - 1]]
+    if unused:
+        warnings.warn(
+            f"low_values{unused} differ from high_values of the level below and are "
+            "ignored: leaving level k outputs high_values[k-1] (stacked levels).",
+            UserWarning,
+            stacklevel=2,
         )
 
     output = np.zeros_like(x, dtype=float)
@@ -167,6 +228,8 @@ def estimate_hysteresis_parameters(
     y_col: str = "y",
     n_levels: Optional[int] = None,
     verbose: bool = False,
+    min_dwell: int = 1,
+    x_tol: Optional[float] = None,
 ) -> Dict:
     """
     Estimate hysteresis parameters from empirical time-series data.
@@ -187,8 +250,18 @@ def estimate_hysteresis_parameters(
     n_levels : int, optional
         If provided, cluster y values into this many discrete levels using KMeans.
         If None, auto-detect distinct levels (best for already-discrete data).
+        With more than ``MAX_AUTO_LEVELS`` distinct values (continuous or
+        noisy data), nothing is estimated and a warning is issued.
     verbose : bool, default=False
         If True, print diagnostic information
+    min_dwell : int, default=1
+        Minimum run length [samples] of a level. Shorter runs (typically
+        cluster flips caused by noise near a level boundary) are merged into
+        the preceding level before transitions are detected. 1 keeps every run.
+    x_tol : float, optional
+        Dead band on x [same unit as x]: moves of x smaller than this
+        (measurement jitter) do not change the direction used to classify a
+        transition as ascending or descending. Default: 1 % of the range of x.
 
     Returns
     -------
@@ -197,7 +270,15 @@ def estimate_hysteresis_parameters(
         - 'thresholds': List[Tuple[float, float]] - (ascending, descending) pairs
         - 'low_values': List[float] - Output values for low state at each level
         - 'high_values': List[float] - Output values for high state at each level
-        - 'diagnostics': dict - Transition counts and level information
+        - 'diagnostics': dict - Transition counts and level information;
+          'rejected_levels' lists the levels dropped because their thresholds
+          were not usable (ascending <= descending, or out of order).
+
+    Warns
+    -----
+    UserWarning
+        If y has too many distinct values without ``n_levels``, or if levels
+        are rejected.
 
     Examples
     --------
@@ -219,11 +300,18 @@ def estimate_hysteresis_parameters(
     - Works best with clear, discrete output levels
     - Use n_levels parameter if output has continuous variation
     - Consider cleaning outliers with remove_low_x_outliers() first
+    - The direction of a transition is the direction of the last move of x
+      larger than ``x_tol`` before it, so a switch that happens once x has
+      stopped (a lag into a plateau) is still counted, even with jitter on x.
+    - Each threshold is the median of x at the observed transitions. If the
+      output lags x (a timer), thresholds estimated on ramps are biased by
+      ``lag * dx/dt``: ascending too high, descending too low.
     """
     x = df[x_col].values
     y = df[y_col].values.copy()
 
     # Cluster y values if requested
+    clustered = False
     if n_levels is not None:
         try:
             from sklearn.cluster import KMeans
@@ -231,6 +319,7 @@ def estimate_hysteresis_parameters(
             km = KMeans(n_clusters=n_levels, random_state=42, n_init=10)
             y_clusters = km.fit_predict(y.reshape(-1, 1))
             y = km.cluster_centers_[y_clusters].flatten()
+            clustered = True
             if verbose:
                 logger.info(f"Clustered y into {n_levels} levels")
         except ImportError:
@@ -238,13 +327,15 @@ def estimate_hysteresis_parameters(
                 "sklearn not available. Using data-driven level detection instead."
             )
 
-    # Compute derivatives to identify direction of change
-    dx = np.diff(x, prepend=np.nan)
-    dy = np.diff(y, prepend=np.nan)
+    # Merge runs shorter than min_dwell (noise flips) into the preceding level
+    if min_dwell > 1:
+        y = _merge_short_runs(y, min_dwell)
 
-    # Classify direction of x change
-    is_increasing = dx[1:] > 1e-10
-    is_decreasing = dx[1:] < -1e-10
+    # Direction of the last significant move of x at or before each sample
+    if x_tol is None:
+        x_tol = 0.01 * float(np.nanmax(x) - np.nanmin(x)) if len(x) else 0.0
+    trend = _last_move_direction(x, x_tol)
+    dy = np.diff(y, prepend=np.nan)
 
     # Find transitions (significant y changes)
     transitions = np.where(np.abs(dy[1:]) > 1e-10)[0] + 1
@@ -252,6 +343,27 @@ def estimate_hysteresis_parameters(
     # Identify distinct output levels
     unique_y = sorted(set(np.round(y, decimals=8)))
     n_levels_found = len(unique_y)
+
+    if not clustered and n_levels_found > MAX_AUTO_LEVELS:
+        warnings.warn(
+            f"y has {n_levels_found} distinct values: it is not discrete. "
+            "Pass n_levels to cluster it into levels; nothing estimated.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return {
+            "thresholds": [],
+            "low_values": [],
+            "high_values": [],
+            "diagnostics": {
+                "n_transitions": len(transitions),
+                "n_levels_found": n_levels_found,
+                "n_valid_levels": 0,
+                "ascending_obs": {},
+                "descending_obs": {},
+                "rejected_levels": [],
+            },
+        }
 
     if verbose:
         logger.info(f"Found {n_levels_found} distinct output levels")
@@ -275,30 +387,30 @@ def estimate_hysteresis_parameters(
         except ValueError:
             continue
 
-        # Ascending: x increasing, y moving to higher level
-        if level_to > level_from and is_increasing[t_idx - 1]:
+        # Ascending: x last moved up, y moving to higher level
+        if level_to > level_from and trend[t_idx] > 0:
             if level_to not in ascending_observations:
                 ascending_observations[level_to] = []
             ascending_observations[level_to].append(x_at_transition)
 
-        # Descending: x decreasing, y moving to lower level
-        if level_to < level_from and is_decreasing[t_idx - 1]:
+        # Descending: x last moved down, y moving to lower level
+        if level_to < level_from and trend[t_idx] < 0:
             if level_from not in descending_observations:
                 descending_observations[level_from] = []
             descending_observations[level_from].append(x_at_transition)
 
-    # Compute mean thresholds
+    # Compute median thresholds (robust to the odd spurious transition)
     ascending_thresholds = []
     descending_thresholds = []
 
     for i in range(n_levels_found):
         asc_threshold = (
-            float(np.mean(ascending_observations[i]))
+            float(np.median(ascending_observations[i]))
             if i in ascending_observations
             else None
         )
         desc_threshold = (
-            float(np.mean(descending_observations[i]))
+            float(np.median(descending_observations[i]))
             if i in descending_observations
             else None
         )
@@ -328,16 +440,39 @@ def estimate_hysteresis_parameters(
 
     # Sort by low_values to ensure ascending order
     sorted_items = sorted(zip(low_values, high_values, thresholds))
-    low_values = [item[0] for item in sorted_items]
-    high_values = [item[1] for item in sorted_items]
-    thresholds = [item[2] for item in sorted_items]
+
+    # Keep only levels usable by multi_level_hysteresis: ascending above
+    # descending, and both increasing from one kept level to the next
+    kept = []
+    rejected = []
+    for low, high, (asc, desc) in sorted_items:
+        if asc <= desc:
+            reason = "ascending <= descending"
+        elif kept and (asc <= kept[-1][2][0] or desc <= kept[-1][2][1]):
+            reason = "out of order"
+        else:
+            kept.append((low, high, (asc, desc)))
+            continue
+        rejected.append({"value": high, "thresholds": (asc, desc), "reason": reason})
+    if rejected:
+        warnings.warn(
+            f"{len(rejected)} level(s) rejected: {rejected}",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    high_values = [item[1] for item in kept]
+    thresholds = [item[2] for item in kept]
+    # Stacked levels: the low value of a level is the high value of the one below
+    low_values = [kept[0][0]] + high_values[:-1] if kept else []
 
     diagnostics = {
         "n_transitions": len(transitions),
         "n_levels_found": n_levels_found,
-        "n_valid_levels": len(valid_indices),
+        "n_valid_levels": len(kept),
         "ascending_obs": {k: len(v) for k, v in ascending_observations.items()},
         "descending_obs": {k: len(v) for k, v in descending_observations.items()},
+        "rejected_levels": rejected,
     }
 
     return {
