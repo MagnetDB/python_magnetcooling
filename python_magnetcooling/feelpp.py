@@ -6,9 +6,8 @@ from typing import Dict, Optional
 
 import pandas as pd
 
-from .channel import CoolingLevel
+from .channel import AxialDiscretization, CoolingLevel
 from .thermohydraulics import (
-    AxialDiscretization,
     ChannelGeometry,
     ChannelInput,
     ThermalHydraulicCalculator,
@@ -46,7 +45,7 @@ class FeelppThermalHydraulicAdapter:
         Returns:
             (ThermalHydraulicOutput, parameters_update, dict_df_update)
         """
-        waterflow = targets[target]["waterflow"]
+        # waterflow = targets[target]["waterflow"]
         objectif = abs(targets[target]["objectif"])
 
         th_input = self._build_input_from_feelpp(
@@ -55,7 +54,9 @@ class FeelppThermalHydraulicAdapter:
 
         th_output = self.calculator.compute(th_input)
 
-        parameters_update = self._extract_parameter_updates(th_output, p_params, args, parameters, basedir)
+        parameters_update = self._extract_parameter_updates(
+            th_output, p_params, args, parameters, basedir
+        )
         dict_df_update = self._update_dict_df(dict_df, target, th_output, p_params)
 
         return th_output, parameters_update, dict_df_update
@@ -114,11 +115,15 @@ class FeelppThermalHydraulicAdapter:
                     _csvfile = TwH[i]["filename"].replace("$cfgdir", basedir)
                     _tw_data = pd.read_csv(_csvfile, sep=",")
                     Tw_inlet = float(_tw_data["Tw"].iloc[0])
+                    # Tw table (gradHZ, gradHZH): no dTw parameter; the table
+                    # holds the profile of the previous iteration, its last row
+                    # the previous outlet temperature.
+                    T_out_guess = float(_tw_data["Tw"].iloc[-1])
                 else:
                     Tw_inlet = TwH[i]
-                T_out_guess = (
-                    Tw_inlet + dTwH[i] if not isinstance(dTwH[i], dict) else None
-                )
+                    T_out_guess = (
+                        Tw_inlet + dTwH[i] if not isinstance(dTwH[i], dict) else None
+                    )
                 h_guess = hwH[i] if not isinstance(hwH[i], dict) else None
 
                 channels.append(
@@ -212,11 +217,14 @@ class FeelppThermalHydraulicAdapter:
         cooling_level = CoolingLevel(args.cooling)
 
         if cooling_level.is_per_channel:
-            for channel_out, param_dT, param_h in zip(
-                th_output.channels,
-                p_params.get("dTwH", []),
-                p_params.get("hwH", []),
-            ):
+            # By index, not zip: gradHZ / gradHZH have no dTw parameters, and a
+            # zip with the empty dTwH list would skip every channel.
+            dTwH_params = p_params.get("dTwH", [])
+            hwH_params = p_params.get("hwH", [])
+            for ch_idx, channel_out in enumerate(th_output.channels):
+                param_dT = dTwH_params[ch_idx] if ch_idx < len(dTwH_params) else None
+                param_h = hwH_params[ch_idx] if ch_idx < len(hwH_params) else None
+
                 # Mean heat coefficient (all per-channel levels).
                 if param_h:
                     updates[param_h] = channel_out.heat_coeff
@@ -228,7 +236,6 @@ class FeelppThermalHydraulicAdapter:
                     # If not provided, fall back to total rise only.
                     dTwHZ_params = p_params.get("dTwHZ", [])
                     if dTwHZ_params and channel_out.temp_rise_distribution is not None:
-                        ch_idx = list(th_output.channels).index(channel_out)
                         if ch_idx < len(dTwHZ_params):
                             for param_name, dTw_k in zip(
                                 dTwHZ_params[ch_idx],
@@ -241,7 +248,6 @@ class FeelppThermalHydraulicAdapter:
                     # gradHZH: per-section h coefficients.
                     hwHZ_params = p_params.get("hwHZ", [])
                     if hwHZ_params and channel_out.heat_coeff_distribution is not None:
-                        ch_idx = list(th_output.channels).index(channel_out)
                         if ch_idx < len(hwHZ_params):
                             for param_name, h_k in zip(
                                 hwHZ_params[ch_idx],
@@ -253,13 +259,17 @@ class FeelppThermalHydraulicAdapter:
                     # that feelpp uses as a boundary-condition table.  Without
                     # this, the axial temperature profile is stale on the next
                     # outer iteration.
-                    if parameters is not None and channel_out.temp_rise_distribution is not None:
+                    if (
+                        parameters is not None
+                        and channel_out.temp_rise_distribution is not None
+                    ):
                         _TwH_params = p_params.get("TwH", [])
-                        _ch_idx = list(th_output.channels).index(channel_out)
-                        if _ch_idx < len(_TwH_params):
-                            _twh_val = parameters.get(_TwH_params[_ch_idx])
+                        if ch_idx < len(_TwH_params):
+                            _twh_val = parameters.get(_TwH_params[ch_idx])
                             if isinstance(_twh_val, dict):
-                                _csvfile = _twh_val["filename"].replace("$cfgdir", basedir)
+                                _csvfile = _twh_val["filename"].replace(
+                                    "$cfgdir", basedir
+                                )
                                 _tw_data = pd.read_csv(_csvfile, sep=",")
                                 # Reconstruct absolute Tw from inlet + cumulative rises
                                 _tw_inlet = float(_tw_data["Tw"].iloc[0])
@@ -303,7 +313,9 @@ class FeelppThermalHydraulicAdapter:
             dh_params = p_params.get("Dh", [])
             cname = dh_params[i].replace("Dh_", "") if i < len(dh_params) else f"ch_{i}"
 
-            dict_df[target]["HeatCoeff"][f"hw_{cname}"] = [round(channel_out.heat_coeff, 3)]
+            dict_df[target]["HeatCoeff"][f"hw_{cname}"] = [
+                round(channel_out.heat_coeff, 3)
+            ]
             dict_df[target]["DT"][f"dTw_{cname}"] = [round(channel_out.temp_rise, 3)]
             dict_df[target]["Uw"][f"Uw_{cname}"] = [round(channel_out.velocity, 3)]
 
@@ -313,15 +325,15 @@ class FeelppThermalHydraulicAdapter:
             # gradHZ / gradHZH: store per-section Tw data for feelpp BCs.
             # T_in is already in the parameters; dTw per section is new.
             if channel_out.temp_rise_distribution is not None:
-                dict_df[target].setdefault("DTZ", {})[f"dTwZ_{cname}"] = (
-                    channel_out.temp_rise_distribution
-                )
+                dict_df[target].setdefault("DTZ", {})[
+                    f"dTwZ_{cname}"
+                ] = channel_out.temp_rise_distribution
 
             # gradHZH: store per-section h distribution for feelpp BCs.
             if channel_out.heat_coeff_distribution is not None:
-                dict_df[target].setdefault("HeatCoeffZ", {})[f"hwZ_{cname}"] = (
-                    channel_out.heat_coeff_distribution
-                )
+                dict_df[target].setdefault("HeatCoeffZ", {})[
+                    f"hwZ_{cname}"
+                ] = channel_out.heat_coeff_distribution
 
         dict_df[target]["Tout"] = th_output.outlet_temp_mixed
         dict_df[target]["flow"] = th_output.total_flow_rate

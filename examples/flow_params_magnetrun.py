@@ -10,8 +10,9 @@ from typing import List
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from python_magnetrun.plotting.backend import get_backend
+from python_magnetrun.plotting.timeseries import plot_xy
 from python_magnetrun.processing.fit import find_eqn, fit
-from python_magnetrun.utils.plots import plot_df
 from sympy import Symbol
 from tabulate import tabulate
 
@@ -50,16 +51,20 @@ def stats(
         print(f"df: nrows={df.shape[0]}, results: nrows={result.shape[0]}")
         print(f"result max: {result[Ikey].max()}")
 
-    plot_df(
-        filename,
-        df,
-        key1=Ikey,
-        key2=Okey,
-        fit=None,
-        show=show,
-        debug=debug,
-        wd=wd,
+    from pathlib import Path
+    b = get_backend("matplotlib")
+    fig = plot_xy(
+        df, [(Ikey, Okey)],
+        backend=b,
+        title=f"{filename}: {Okey}({Ikey})",
+        marker="o",
+        linestyle="none",
     )
+    b.finalize(fig, xlabel=Ikey)
+    if show:
+        b.show(fig)
+    else:
+        b.save(fig, Path(wd) / f"{filename}-{Ikey}_vs_{Okey}.png")
 
     if debug:
         stats = result[Okey].describe(include="all")
@@ -181,8 +186,10 @@ def compute(
     def vpump_func(x, a: float, b: float):
         return a * (x / Imax) ** 2 + b
 
-    x = _df[Ikey].to_numpy()
-    y = _df[RpmKey].to_numpy()
+    # Sorted by current: the segment check below needs the highest current last.
+    order = np.argsort(_df[Ikey].to_numpy(), kind="stable")
+    x = _df[Ikey].to_numpy()[order]
+    y = _df[RpmKey].to_numpy()[order]
     for segment in [1, 2]:
         my_pwlf, eqns = pwlf_fit(Ikey, x, RpmKey, y, degree=2, segment=segment, show=True)
         # TODO if error ?my_pwlf.standard_errors()? on brkpoints is big, try with 1 segment
@@ -197,11 +204,11 @@ def compute(
         Imax = my_pwlf.fit_breaks[1]
 
     print(f"new Vp0={flow_params['Vp0']['value']} -> {eqns[0].evalf(subs={Symbol('x'): 0})}")
-    print(f"new Vpmax={flow_params['Vpmax']['value']} -> {eqns[0].evalf(subs={Symbol('x'): Imax})}")
-    params = [
-        float(eqns[0].evalf(subs={Symbol("x"): Imax})),
-        float(eqns[0].evalf(subs={Symbol("x"): 0})),
-    ]
+    # Vpmax is the speed rise from Vp0 to Imax (WaterFlow: Vp = Vpmax·(I/Imax)² + Vp0).
+    vp_imax = float(eqns[0].evalf(subs={Symbol("x"): Imax}))
+    vp_zero = float(eqns[0].evalf(subs={Symbol("x"): 0}))
+    print(f"new Vpmax={flow_params['Vpmax']['value']} -> {vp_imax - vp_zero}")
+    params = [vp_imax - vp_zero, vp_zero]
 
     flow_params["Imax"]["value"] = Imax
     flow_params["Vp0"]["value"] = params[1]
@@ -286,16 +293,10 @@ def debitbrut(df: pd.DataFrame, ofile: str, nlevels: int = 4):
     print(f"debitbrut: ofile={ofile}, nlevels={nlevels}")
 
     # Secondary Flow (debitbrut) analysis
-    qt0 = df.index.values[0]
 
-    qsymbol = "Q"
-    psymbol = "P"
-    punit = "P"
     from pint import UnitRegistry
 
     ureg = UnitRegistry()
-    qunit = ureg.meter**3 / ureg.hour
-    punit = ureg.megawatt
 
     # use pwlf to get threshold and value
     # TODO how to estimate the number of segment

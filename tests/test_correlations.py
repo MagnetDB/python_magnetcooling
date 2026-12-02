@@ -73,6 +73,25 @@ class TestMontgomeryCorrelation:
         assert h > 100  # Minimum reasonable value
         assert h < 1e6  # Maximum reasonable value
 
+    def test_montgomery_dh_in_meters(self):
+        """Test that Dh enters the formula in meters (M23072801 helix channel)"""
+        corr = MontgomeryCorrelation()
+        temperature, velocity, dh = 307.77, 21.955, 1.5467e-3
+
+        h = corr.compute(
+            temperature=temperature,
+            pressure=10.0,
+            velocity=velocity,
+            hydraulic_diameter=dh,
+            length=0.436,
+        )
+
+        expected = (
+            1426.404 * (1.0 + 0.015 * (temperature - 273.15)) * velocity**0.8 / dh**0.2
+        )
+        assert h == pytest.approx(expected, rel=1e-12)
+        assert h == pytest.approx(93_590, rel=1e-3)
+
     def test_montgomery_increases_with_velocity(self, standard_water_conditions):
         """Test that h increases with velocity"""
         corr = MontgomeryCorrelation()

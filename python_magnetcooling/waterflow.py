@@ -9,9 +9,9 @@ This module handles:
 """
 
 import json
+import warnings
 from dataclasses import dataclass, field
 from typing import List
-from warnings import simplefilter
 
 import numpy as np
 from pint import Quantity, UnitRegistry
@@ -27,7 +27,6 @@ Quantity([])
 ureg = UnitRegistry()
 ureg.default_system = "SI"
 ureg.autoconvert_offset_to_baseunit = True
-
 
 
 @dataclass
@@ -50,7 +49,7 @@ class WaterFlow:
         hysteresis_thresholds: List of (ascending, descending) power threshold tuples [MW]
         hysteresis_low_values: Flow rates for low state at each level [m³/h]
         hysteresis_high_values: Flow rates for high state at each level [m³/h]
-    
+
     Examples:
         >>> flow = WaterFlow(
         ...     pump_speed_min=1000,
@@ -74,32 +73,53 @@ class WaterFlow:
     pressure_min: float = 4  # bar
     pressure_back: float = 4  # bar
     current_max: float = 28000  # A
-    hysteresis_thresholds: List[tuple] = field(default_factory=list)  # [(asc, desc), ...] in MW
+    hysteresis_thresholds: List[tuple] = field(
+        default_factory=list
+    )  # [(asc, desc), ...] in MW
     hysteresis_low_values: List[float] = field(default_factory=list)  # m³/h
     hysteresis_high_values: List[float] = field(default_factory=list)  # m³/h
 
     @classmethod
     def from_file(cls, filename: str) -> "WaterFlow":
-        """
-        Load flow parameters from JSON file
+        """Load flow parameters from a JSON file.
 
-        Args:
-            filename: Path to JSON file with flow parameters
+        Parameters
+        ----------
+        filename : str
+            Path to the JSON file with flow parameters.
 
-        Returns:
-            WaterFlow instance
+        Returns
+        -------
+        WaterFlow
+            Instance with pump, pressure and (optional) hysteresis parameters.
 
-        Example JSON format:
-        {
-            "Vp0": {"value": 1000, "unit": "rpm"},
-            "Vpmax": {"value": 2840, "unit": "rpm"},
-            "F0": {"value": 0, "unit": "l/s"},
-            "Fmax": {"value": 140, "unit": "l/s"},
-            "Pmax": {"value": 22, "unit": "bar"},
-            "Pmin": {"value": 4, "unit": "bar"},
-            "BP": {"value": 4, "unit": "bar"},
-            "Imax": {"value": 28000, "unit": "A"}
-        }
+        Raises
+        ------
+        ValueError
+            If the ``hysteresis`` thresholds are not [ascending, descending] pairs.
+
+        Notes
+        -----
+        Example JSON format::
+
+            {
+                "Vp0": {"value": 1000, "unit": "rpm"},
+                "Vpmax": {"value": 2840, "unit": "rpm"},
+                "F0": {"value": 0, "unit": "l/s"},
+                "Fmax": {"value": 140, "unit": "l/s"},
+                "Pmax": {"value": 22, "unit": "bar"},
+                "Pmin": {"value": 4, "unit": "bar"},
+                "BP": {"value": 4, "unit": "bar"},
+                "Imax": {"value": 28000, "unit": "A"},
+                "hysteresis": {
+                    "thresholds": [[3, 2], [8, 6], [12, 10]],
+                    "low_values": [100, 200, 300],
+                    "high_values": [200, 300, 400]
+                }
+            }
+
+        The optional ``hysteresis`` section holds [ascending, descending]
+        threshold pairs [MW] and flow values [m³/h].
         """
         with open(filename, "r") as f:
             params = json.load(f)
@@ -111,12 +131,14 @@ class WaterFlow:
 
         if "hysteresis" in params:
             hyst = params["hysteresis"]
-            # Convert thresholds to list of tuples if they're lists
+            # Thresholds are [ascending, descending] pairs, stored as tuples
             thresholds_raw = hyst.get("thresholds", [])
-            if thresholds_raw and isinstance(thresholds_raw[0], (list, tuple)):
-                hysteresis_thresholds = [tuple(t) for t in thresholds_raw]
-            else:
-                hysteresis_thresholds = thresholds_raw
+            if not all(isinstance(t, (list, tuple)) and len(t) == 2 for t in thresholds_raw):
+                raise ValueError(
+                    f"{filename}: hysteresis thresholds must be [ascending, descending] "
+                    f"pairs [MW], got {thresholds_raw}"
+                )
+            hysteresis_thresholds = [tuple(t) for t in thresholds_raw]
             hysteresis_low_values = hyst.get("low_values", [])
             hysteresis_high_values = hyst.get("high_values", [])
 
@@ -131,7 +153,7 @@ class WaterFlow:
             current_max=params["Imax"]["value"],
             hysteresis_thresholds=hysteresis_thresholds,
             hysteresis_low_values=hysteresis_low_values,
-            hysteresis_high_values=hysteresis_high_values
+            hysteresis_high_values=hysteresis_high_values,
         )
 
     def pump_speed(self, current: float) -> float:
@@ -149,7 +171,10 @@ class WaterFlow:
         if current >= self.current_max:
             return self.pump_speed_max + self.pump_speed_min
 
-        return self.pump_speed_max * (current / self.current_max) ** 2 + self.pump_speed_min
+        return (
+            self.pump_speed_max * (current / self.current_max) ** 2
+            + self.pump_speed_min
+        )
 
     def flow_rate(self, current: float) -> float:
         """
@@ -192,7 +217,10 @@ class WaterFlow:
             return self.pressure_min + self.pressure_max
 
         Vp_total = self.pump_speed_max + self.pump_speed_min
-        return self.pressure_min + self.pressure_max * (self.pump_speed(current) / Vp_total) ** 2
+        return (
+            self.pressure_min
+            + self.pressure_max * (self.pump_speed(current) / Vp_total) ** 2
+        )
 
     def pressure_drop(self, current: float) -> float:
         """
@@ -223,41 +251,49 @@ class WaterFlow:
         return self.flow_rate(current) / cross_section
 
     def debitbrut(self, power: float) -> float:
-        """
-        Compute secondary cooling loop flow rate as function of power using hysteresis model.
-        
-        This method uses a multi-level hysteresis model to account for the fact that
-        flow rate control depends not only on current power but also on the direction
-        of power change (increasing vs decreasing).
-        
-        Note: 'debitbrut' is the original French term for secondary loop flow rate.
-        In new CSV files, prefer the column name 'flow_secondary' for clarity.
-        
-        Based on the hysteresis model from examples/hysteresis.py
-        
-        Args:
-            power: Magnet power [MW] (scalar or array)
-            
-        Returns:
-            Secondary cooling loop flow rate [m³/h]
-            
-        Raises:
-            ValueError: If hysteresis parameters are not configured
-            
-        Note:
-            Hysteresis parameters must be set either:
-            - Via from_file() loading a JSON with "hysteresis" section
-            - By directly setting hysteresis_thresholds (as list of tuples),
-              hysteresis_low_values, and hysteresis_high_values attributes
-              
-        Example:
-            >>> flow = WaterFlow()
-            >>> # Each threshold is (ascending, descending) tuple
-            >>> flow.hysteresis_thresholds = [(3, 2), (8, 6), (12, 10)]
-            >>> flow.hysteresis_low_values = [100, 200, 300, 400]
-            >>> flow.hysteresis_high_values = [100, 250, 350, 450]
-            >>> power_sequence = np.array([0, 5, 10, 15, 10, 5, 0])
-            >>> flow_rates = flow.debitbrut(power_sequence)
+        """Compute the secondary cooling loop flow rate from power with the hysteresis model.
+
+        The flow depends on the power and on the direction of its change
+        (increasing vs decreasing), see
+        :func:`python_magnetcooling.hysteresis.multi_level_hysteresis`.
+        'debitbrut' is the original French name of the secondary loop flow; in
+        new CSV files prefer the column name 'flow_secondary'.
+
+        Parameters
+        ----------
+        power : float or numpy.ndarray
+            Power [MW], a scalar or a time-ordered power history.
+
+        Returns
+        -------
+        float or numpy.ndarray
+            Secondary cooling loop flow rate [m³/h], same shape as ``power``.
+
+        Raises
+        ------
+        ValueError
+            If the hysteresis parameters are not configured or their lengths
+            differ.
+
+        Notes
+        -----
+        The model has no state between calls: each call starts from the level
+        given by its first power value, so pass the whole power history as one
+        array, not one value per time step.
+
+        Hysteresis parameters are set either by :meth:`from_file` (JSON
+        ``hysteresis`` section) or by setting ``hysteresis_thresholds`` (list of
+        (ascending, descending) tuples), ``hysteresis_low_values`` and
+        ``hysteresis_high_values`` directly.
+
+        Examples
+        --------
+        >>> flow = WaterFlow()
+        >>> flow.hysteresis_thresholds = [(3, 2), (8, 6), (12, 10)]
+        >>> flow.hysteresis_low_values = [100, 200, 300]
+        >>> flow.hysteresis_high_values = [200, 300, 400]
+        >>> flow.debitbrut(np.array([0, 5, 10, 15, 10, 5, 0]))
+        array([100., 200., 300., 400., 400., 200., 100.])
         """
         if not self.hysteresis_thresholds:
             raise ValueError(
@@ -286,7 +322,7 @@ class WaterFlow:
             power_array,
             self.hysteresis_thresholds,
             self.hysteresis_low_values,
-            self.hysteresis_high_values
+            self.hysteresis_high_values,
         )
 
         # Return scalar if input was scalar
@@ -314,7 +350,7 @@ class WaterFlow:
                 "low_values": self.hysteresis_low_values,
                 "high_values": self.hysteresis_high_values,
                 "unit_thresholds": "MW",
-                "unit_values": "m³/h"
+                "unit_values": "m³/h",
             }
 
         return result

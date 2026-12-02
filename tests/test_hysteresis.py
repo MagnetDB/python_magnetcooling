@@ -163,6 +163,23 @@ class TestMultiLevelHysteresis:
         y = multi_level_hysteresis(x, thresholds, low_values, high_values)
         assert all(y == 100)  # All should be at lowest level
 
+    def test_inconsistent_low_values_warn(self):
+        """low_values[k] != high_values[k-1] is ignored, so it must warn"""
+        x = np.array([0.0, 13.0, 7.0, 0.0])
+        thresholds = [(3, 2), (8, 6), (12, 10)]
+
+        with pytest.warns(UserWarning, match="low_values"):
+            y = multi_level_hysteresis(x, thresholds, [100, -999, -999], [200, 300, 400])
+
+        # Stacked semantics: leaving level k gives high_values[k-1]
+        np.testing.assert_array_equal(y, [100, 400, 300, 100])
+
+    def test_consistent_low_values_do_not_warn(self, recwarn):
+        """Stacked parameters (low_values[k] == high_values[k-1]) are silent"""
+        x = np.array([0.0, 13.0, 7.0, 0.0])
+        multi_level_hysteresis(x, [(3, 2), (8, 6), (12, 10)], [100, 200, 300], [200, 300, 400])
+        assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+
 
 class TestEstimateHysteresisParameters:
     """Test hysteresis parameter estimation"""
@@ -204,10 +221,9 @@ class TestEstimateHysteresisParameters:
         """Test with explicit n_levels parameter"""
         # Try sklearn import first
         try:
-            from sklearn.cluster import KMeans
-            sklearn_available = True
+            from sklearn.cluster import KMeans  # noqa: F401
         except ImportError:
-            sklearn_available = False
+            pass
 
         # Create data with continuous y values that should cluster into 2 levels
         x = np.concatenate([
@@ -266,6 +282,86 @@ class TestEstimateHysteresisParameters:
 
         # Just ensure it completes without error
         assert "diagnostics" in result
+
+    def test_transition_lagging_into_plateau(self):
+        """A switch that happens after x has stopped moving is still counted"""
+        # x steps up then holds; y follows 2 samples later (on the plateau)
+        x = np.array([1.0, 4.0, 4.0, 4.0, 4.0, 1.0, 1.0, 1.0])
+        y = np.array([100, 100, 100, 200, 200, 200, 100, 100.0])
+
+        result = estimate_hysteresis_parameters(pd.DataFrame({"x": x, "y": y}))
+
+        assert result["thresholds"] == [(4.0, 1.0)]
+        assert result["low_values"] == [100.0]
+        assert result["high_values"] == [200.0]
+
+    def test_lagging_transition_with_jitter_on_plateau(self):
+        """Measurement jitter on the plateau must not flip the direction of a lagged switch"""
+        # power steps 1 -> 4 MW, jitters by 0.01 MW, the flow follows 3 samples later
+        # just after a small downward jitter (pattern seen in M9 pupitre data)
+        x = np.array([1.0, 1.0, 4.0, 4.01, 4.0, 3.99, 4.0, 4.0, 1.0, 1.0, 1.0])
+        y = np.array([100, 100, 100, 100, 100, 200, 200, 200, 200, 100, 100.0])
+
+        result = estimate_hysteresis_parameters(pd.DataFrame({"x": x, "y": y}))
+
+        assert result["thresholds"] == [(3.99, 1.0)]
+
+    def test_continuous_y_without_n_levels(self):
+        """Noisy continuous y with n_levels=None must not yield one level per value"""
+        rng = np.random.default_rng(0)
+        x = np.r_[np.linspace(0, 10, 200), np.linspace(10, 0, 200)]
+        y = np.where(x > 5, 200.0, 100.0) + rng.normal(0, 2, 400)
+
+        with pytest.warns(UserWarning, match="n_levels"):
+            result = estimate_hysteresis_parameters(pd.DataFrame({"x": x, "y": y}))
+
+        assert result["thresholds"] == []
+        assert result["diagnostics"]["n_levels_found"] == 400
+
+    @pytest.mark.parametrize("seed", range(5))
+    def test_min_dwell_suppresses_noise_flips(self, seed):
+        """Short cluster flips from noise must not bias or invert the thresholds"""
+        pytest.importorskip("sklearn")
+        x = np.r_[np.linspace(0, 10, 200), np.linspace(10, 0, 200)]
+        y_true = np.r_[np.where(x[:200] > 5, 200.0, 100.0), np.where(x[200:] < 3, 100.0, 200.0)]
+        y = y_true + np.random.default_rng(seed).normal(0, 25, 400)
+
+        result = estimate_hysteresis_parameters(
+            pd.DataFrame({"x": x, "y": y}), n_levels=2, min_dwell=10
+        )
+
+        assert len(result["thresholds"]) == 1
+        asc, desc = result["thresholds"][0]
+        assert asc == pytest.approx(5.0, abs=0.5)
+        assert desc == pytest.approx(3.0, abs=0.5)
+
+    def test_inverted_level_is_rejected(self):
+        """A level whose ascending threshold is not above its descending one is dropped"""
+        # y rises at x=3 on the ascent but falls back at x=6 on the descent
+        x = np.r_[np.linspace(0, 10, 11), np.linspace(9, 0, 10)]
+        y = np.r_[np.where(x[:11] > 3, 200.0, 100.0), np.where(x[11:] > 6, 200.0, 100.0)]
+
+        with pytest.warns(UserWarning, match="rejected"):
+            result = estimate_hysteresis_parameters(pd.DataFrame({"x": x, "y": y}))
+
+        assert result["thresholds"] == []
+        assert result["diagnostics"]["rejected_levels"]
+
+    def test_estimated_parameters_are_always_applicable(self):
+        """Whatever is returned must be accepted by multi_level_hysteresis"""
+        rng = np.random.default_rng(3)
+        x = np.r_[np.linspace(0, 10, 200), np.linspace(10, 0, 200)]
+        y = np.r_[np.where(x[:200] > 5, 200.0, 100.0), np.where(x[200:] < 3, 100.0, 200.0)]
+        y = y + rng.normal(0, 25, 400)
+
+        result = estimate_hysteresis_parameters(pd.DataFrame({"x": x, "y": y}), n_levels=2)
+
+        for asc, desc in result["thresholds"]:
+            assert desc < asc
+        if result["thresholds"]:
+            multi_level_hysteresis(
+                x, result["thresholds"], result["low_values"], result["high_values"]
+            )
 
 
 class TestRemoveLowXOutliers:
